@@ -10,6 +10,8 @@
 (define-constant err-invalid-weather-data (err u108))
 (define-constant err-unauthorized-oracle (err u109))
 
+(define-constant err-invalid-tier (err u110))
+
 (define-data-var next-policy-id uint u1)
 (define-data-var contract-balance uint u0)
 (define-data-var oracle-address principal contract-owner)
@@ -245,5 +247,102 @@
       none
     )
     none
+  )
+)
+
+
+(define-map farmer-tiers
+  { farmer: principal }
+  { 
+    tier: uint,
+    policies-purchased: uint,
+    total-premiums-paid: uint,
+    last-updated: uint
+  }
+)
+
+(define-private (calculate-discount-tier (policies-count uint))
+  (if (>= policies-count u10)
+    u4
+    (if (>= policies-count u5)
+      u3
+      (if (>= policies-count u3)
+        u2
+        (if (>= policies-count u1)
+          u1
+          u0
+        )
+      )
+    )
+  )
+)
+
+(define-private (calculate-discount-percentage (tier uint))
+  (if (is-eq tier u4)
+    u20
+    (if (is-eq tier u3)
+      u15
+      (if (is-eq tier u2)
+        u10
+        (if (is-eq tier u1)
+          u5
+          u0
+        )
+      )
+    )
+  )
+)
+
+(define-private (apply-discount (premium uint) (discount-percentage uint))
+  (- premium (/ (* premium discount-percentage) u100))
+)
+
+(define-private (update-farmer-tier (farmer principal) (premium uint))
+  (let
+    (
+      (current-tier-data (default-to 
+        { tier: u0, policies-purchased: u0, total-premiums-paid: u0, last-updated: u0 }
+        (map-get? farmer-tiers { farmer: farmer })
+      ))
+      (new-policies-count (+ (get policies-purchased current-tier-data) u1))
+      (new-total-premiums (+ (get total-premiums-paid current-tier-data) premium))
+      (new-tier (calculate-discount-tier new-policies-count))
+    )
+    (map-set farmer-tiers
+      { farmer: farmer }
+      {
+        tier: new-tier,
+        policies-purchased: new-policies-count,
+        total-premiums-paid: new-total-premiums,
+        last-updated: stacks-block-height
+      }
+    )
+    new-tier
+  )
+)
+
+(define-read-only (get-farmer-tier (farmer principal))
+  (map-get? farmer-tiers { farmer: farmer })
+)
+
+(define-read-only (get-discount-for-farmer (farmer principal))
+  (match (map-get? farmer-tiers { farmer: farmer })
+    tier-data (calculate-discount-percentage (get tier tier-data))
+    u0
+  )
+)
+
+(define-read-only (calculate-discounted-premium (farmer principal) (premium uint))
+  (let
+    (
+      (discount-percentage (get-discount-for-farmer farmer))
+      (discounted-premium (apply-discount premium discount-percentage))
+    )
+    { 
+      original-premium: premium,
+      discount-percentage: discount-percentage,
+      discounted-premium: discounted-premium,
+      savings: (- premium discounted-premium)
+    }
   )
 )
