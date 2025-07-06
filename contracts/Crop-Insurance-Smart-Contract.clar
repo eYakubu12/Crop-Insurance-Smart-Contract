@@ -1,0 +1,348 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-already-exists (err u102))
+(define-constant err-insufficient-funds (err u103))
+(define-constant err-invalid-amount (err u104))
+(define-constant err-policy-expired (err u105))
+(define-constant err-policy-not-active (err u106))
+(define-constant err-claim-already-processed (err u107))
+(define-constant err-invalid-weather-data (err u108))
+(define-constant err-unauthorized-oracle (err u109))
+
+(define-constant err-invalid-tier (err u110))
+
+(define-data-var next-policy-id uint u1)
+(define-data-var contract-balance uint u0)
+(define-data-var oracle-address principal contract-owner)
+
+(define-map policies
+  { policy-id: uint }
+  {
+    farmer: principal,
+    premium-paid: uint,
+    coverage-amount: uint,
+    start-block: uint,
+    end-block: uint,
+    crop-type: (string-ascii 50),
+    location: (string-ascii 100),
+    is-active: bool,
+    claim-processed: bool
+  }
+)
+
+(define-map weather-events
+  { event-id: uint }
+  {
+    event-type: (string-ascii 20),
+    location: (string-ascii 100),
+    severity: uint,
+    block-height: uint,
+    verified: bool
+  }
+)
+
+(define-map farmer-policies
+  { farmer: principal }
+  { policy-ids: (list 50 uint) }
+)
+
+(define-data-var next-event-id uint u1)
+
+(define-public (create-policy (premium uint) (coverage-amount uint) (duration-blocks uint) (crop-type (string-ascii 50)) (location (string-ascii 100)))
+  (let
+    (
+      (policy-id (var-get next-policy-id))
+      (current-block stacks-block-height)
+      (end-block (+ current-block duration-blocks))
+    )
+    (asserts! (> premium u0) err-invalid-amount)
+    (asserts! (> coverage-amount u0) err-invalid-amount)
+    (asserts! (>= coverage-amount (* premium u2)) err-invalid-amount)
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (map-set policies
+      { policy-id: policy-id }
+      {
+        farmer: tx-sender,
+        premium-paid: premium,
+        coverage-amount: coverage-amount,
+        start-block: current-block,
+        end-block: end-block,
+        crop-type: crop-type,
+        location: location,
+        is-active: true,
+        claim-processed: false
+      }
+    )
+    (let
+      (
+        (current-policies (default-to { policy-ids: (list) } (map-get? farmer-policies { farmer: tx-sender })))
+        (updated-policies (unwrap! (as-max-len? (append (get policy-ids current-policies) policy-id) u50) err-invalid-amount))
+      )
+      (map-set farmer-policies { farmer: tx-sender } { policy-ids: updated-policies })
+    )
+    (var-set next-policy-id (+ policy-id u1))
+    (var-set contract-balance (+ (var-get contract-balance) premium))
+    (ok policy-id)
+  )
+)
+
+(define-public (report-weather-event (event-type (string-ascii 20)) (location (string-ascii 100)) (severity uint))
+  (let
+    (
+      (event-id (var-get next-event-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (var-get oracle-address)) err-unauthorized-oracle)
+    (asserts! (and (>= severity u1) (<= severity u10)) err-invalid-weather-data)
+    (map-set weather-events
+      { event-id: event-id }
+      {
+        event-type: event-type,
+        location: location,
+        severity: severity,
+        block-height: current-block,
+        verified: true
+      }
+    )
+    (var-set next-event-id (+ event-id u1))
+    (ok event-id)
+  )
+)
+
+(define-public (file-claim (policy-id uint) (event-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) err-not-found))
+      (weather-event (unwrap! (map-get? weather-events { event-id: event-id }) err-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq (get farmer policy) tx-sender) err-owner-only)
+    (asserts! (get is-active policy) err-policy-not-active)
+    (asserts! (< current-block (get end-block policy)) err-policy-expired)
+    (asserts! (not (get claim-processed policy)) err-claim-already-processed)
+    (asserts! (get verified weather-event) err-invalid-weather-data)
+    (asserts! (>= (get block-height weather-event) (get start-block policy)) err-invalid-weather-data)
+    (asserts! (is-eq (get location policy) (get location weather-event)) err-invalid-weather-data)
+    (asserts! (>= (get severity weather-event) u6) err-invalid-weather-data)
+    (let
+      (
+        (payout-amount (calculate-payout (get coverage-amount policy) (get severity weather-event)))
+      )
+      (asserts! (<= payout-amount (var-get contract-balance)) err-insufficient-funds)
+      (try! (as-contract (stx-transfer? payout-amount tx-sender (get farmer policy))))
+      (map-set policies
+        { policy-id: policy-id }
+        (merge policy { claim-processed: true, is-active: false })
+      )
+      (var-set contract-balance (- (var-get contract-balance) payout-amount))
+      (ok payout-amount)
+    )
+  )
+)
+
+(define-private (calculate-payout (coverage-amount uint) (severity uint))
+  (if (>= severity u9)
+    coverage-amount
+    (if (>= severity u7)
+      (/ (* coverage-amount u75) u100)
+      (/ (* coverage-amount u50) u100)
+    )
+  )
+)
+
+(define-public (cancel-policy (policy-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) err-not-found))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq (get farmer policy) tx-sender) err-owner-only)
+    (asserts! (get is-active policy) err-policy-not-active)
+    (asserts! (< current-block (get end-block policy)) err-policy-expired)
+    (asserts! (not (get claim-processed policy)) err-claim-already-processed)
+    (let
+      (
+        (refund-amount (/ (get premium-paid policy) u2))
+      )
+      (try! (as-contract (stx-transfer? refund-amount tx-sender (get farmer policy))))
+      (map-set policies
+        { policy-id: policy-id }
+        (merge policy { is-active: false })
+      )
+      (var-set contract-balance (- (var-get contract-balance) refund-amount))
+      (ok refund-amount)
+    )
+  )
+)
+
+(define-public (set-oracle (new-oracle principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set oracle-address new-oracle)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-funds (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= amount (var-get contract-balance)) err-insufficient-funds)
+    (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
+    (var-set contract-balance (- (var-get contract-balance) amount))
+    (ok amount)
+  )
+)
+
+(define-read-only (get-policy (policy-id uint))
+  (map-get? policies { policy-id: policy-id })
+)
+
+(define-read-only (get-weather-event (event-id uint))
+  (map-get? weather-events { event-id: event-id })
+)
+
+(define-read-only (get-farmer-policies (farmer principal))
+  (map-get? farmer-policies { farmer: farmer })
+)
+
+(define-read-only (get-contract-balance)
+  (var-get contract-balance)
+)
+
+(define-read-only (get-next-policy-id)
+  (var-get next-policy-id)
+)
+
+(define-read-only (get-oracle-address)
+  (var-get oracle-address)
+)
+
+(define-read-only (is-policy-eligible-for-claim (policy-id uint) (event-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy
+    (match (map-get? weather-events { event-id: event-id })
+      weather-event
+      (and
+        (get is-active policy)
+        (not (get claim-processed policy))
+        (< stacks-block-height (get end-block policy))
+        (get verified weather-event)
+        (>= (get block-height weather-event) (get start-block policy))
+        (is-eq (get location policy) (get location weather-event))
+        (>= (get severity weather-event) u6)
+      )
+      false
+    )
+    false
+  )
+)
+
+(define-read-only (calculate-potential-payout (policy-id uint) (event-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy
+    (match (map-get? weather-events { event-id: event-id })
+      weather-event
+      (some (calculate-payout (get coverage-amount policy) (get severity weather-event)))
+      none
+    )
+    none
+  )
+)
+
+
+(define-map farmer-tiers
+  { farmer: principal }
+  { 
+    tier: uint,
+    policies-purchased: uint,
+    total-premiums-paid: uint,
+    last-updated: uint
+  }
+)
+
+(define-private (calculate-discount-tier (policies-count uint))
+  (if (>= policies-count u10)
+    u4
+    (if (>= policies-count u5)
+      u3
+      (if (>= policies-count u3)
+        u2
+        (if (>= policies-count u1)
+          u1
+          u0
+        )
+      )
+    )
+  )
+)
+
+(define-private (calculate-discount-percentage (tier uint))
+  (if (is-eq tier u4)
+    u20
+    (if (is-eq tier u3)
+      u15
+      (if (is-eq tier u2)
+        u10
+        (if (is-eq tier u1)
+          u5
+          u0
+        )
+      )
+    )
+  )
+)
+
+(define-private (apply-discount (premium uint) (discount-percentage uint))
+  (- premium (/ (* premium discount-percentage) u100))
+)
+
+(define-private (update-farmer-tier (farmer principal) (premium uint))
+  (let
+    (
+      (current-tier-data (default-to 
+        { tier: u0, policies-purchased: u0, total-premiums-paid: u0, last-updated: u0 }
+        (map-get? farmer-tiers { farmer: farmer })
+      ))
+      (new-policies-count (+ (get policies-purchased current-tier-data) u1))
+      (new-total-premiums (+ (get total-premiums-paid current-tier-data) premium))
+      (new-tier (calculate-discount-tier new-policies-count))
+    )
+    (map-set farmer-tiers
+      { farmer: farmer }
+      {
+        tier: new-tier,
+        policies-purchased: new-policies-count,
+        total-premiums-paid: new-total-premiums,
+        last-updated: stacks-block-height
+      }
+    )
+    new-tier
+  )
+)
+
+(define-read-only (get-farmer-tier (farmer principal))
+  (map-get? farmer-tiers { farmer: farmer })
+)
+
+(define-read-only (get-discount-for-farmer (farmer principal))
+  (match (map-get? farmer-tiers { farmer: farmer })
+    tier-data (calculate-discount-percentage (get tier tier-data))
+    u0
+  )
+)
+
+(define-read-only (calculate-discounted-premium (farmer principal) (premium uint))
+  (let
+    (
+      (discount-percentage (get-discount-for-farmer farmer))
+      (discounted-premium (apply-discount premium discount-percentage))
+    )
+    { 
+      original-premium: premium,
+      discount-percentage: discount-percentage,
+      discounted-premium: discounted-premium,
+      savings: (- premium discounted-premium)
+    }
+  )
+)
