@@ -10,6 +10,10 @@
 (define-constant err-invalid-weather-data (err u108))
 (define-constant err-unauthorized-oracle (err u109))
 
+(define-constant err-invalid-risk-score (err u111))
+(define-constant err-risk-data-not-found (err u112))
+
+
 (define-constant err-invalid-tier (err u110))
 
 (define-data-var next-policy-id uint u1)
@@ -345,4 +349,138 @@
       savings: (- premium discounted-premium)
     }
   )
+)
+
+(define-map location-risk-factors
+  { location: (string-ascii 100) }
+  {
+    flood-risk: uint,
+    drought-risk: uint,
+    storm-risk: uint,
+    temperature-variance: uint,
+    historical-events: uint
+  }
+)
+
+(define-map crop-vulnerability
+  { crop-type: (string-ascii 50) }
+  {
+    drought-sensitivity: uint,
+    flood-sensitivity: uint,
+    storm-sensitivity: uint,
+    temperature-sensitivity: uint
+  }
+)
+
+(define-map policy-risk-scores
+  { policy-id: uint }
+  {
+    overall-score: uint,
+    location-score: uint,
+    crop-score: uint,
+    risk-level: (string-ascii 10),
+    assessment-block: uint
+  }
+)
+
+(define-public (set-location-risk (location (string-ascii 100)) (flood uint) (drought uint) (storm uint) (temp-var uint) (historical uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (<= flood u10) (<= drought u10) (<= storm u10) (<= temp-var u10) (<= historical u20)) err-invalid-risk-score)
+    (map-set location-risk-factors
+      { location: location }
+      {
+        flood-risk: flood,
+        drought-risk: drought,
+        storm-risk: storm,
+        temperature-variance: temp-var,
+        historical-events: historical
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (set-crop-vulnerability (crop (string-ascii 50)) (drought uint) (flood uint) (storm uint) (temp uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (<= drought u10) (<= flood u10) (<= storm u10) (<= temp u10)) err-invalid-risk-score)
+    (map-set crop-vulnerability
+      { crop-type: crop }
+      {
+        drought-sensitivity: drought,
+        flood-sensitivity: flood,
+        storm-sensitivity: storm,
+        temperature-sensitivity: temp
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (calculate-location-risk-score (location (string-ascii 100)))
+  (match (map-get? location-risk-factors { location: location })
+    risk-data
+    (+ (get flood-risk risk-data)
+       (get drought-risk risk-data)
+       (get storm-risk risk-data)
+       (get temperature-variance risk-data)
+       (/ (get historical-events risk-data) u2))
+    u25
+  )
+)
+
+(define-private (calculate-crop-risk-score (crop (string-ascii 50)))
+  (match (map-get? crop-vulnerability { crop-type: crop })
+    vuln-data
+    (+ (get drought-sensitivity vuln-data)
+       (get flood-sensitivity vuln-data)
+       (get storm-sensitivity vuln-data)
+       (get temperature-sensitivity vuln-data))
+    u20
+  )
+)
+
+(define-private (determine-risk-level (score uint))
+  (if (>= score u60)
+    "HIGH"
+    (if (>= score u40)
+      "MEDIUM"
+      "LOW"
+    )
+  )
+)
+
+(define-public (assess-policy-risk (policy-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) err-not-found))
+      (location-score (calculate-location-risk-score (get location policy)))
+      (crop-score (calculate-crop-risk-score (get crop-type policy)))
+      (overall-score (+ location-score crop-score))
+    )
+    (map-set policy-risk-scores
+      { policy-id: policy-id }
+      {
+        overall-score: overall-score,
+        location-score: location-score,
+        crop-score: crop-score,
+        risk-level: (determine-risk-level overall-score),
+        assessment-block: stacks-block-height
+      }
+    )
+    (ok overall-score)
+  )
+)
+
+(define-read-only (get-policy-risk-score (policy-id uint))
+  (map-get? policy-risk-scores { policy-id: policy-id })
+)
+
+(define-read-only (get-location-risk (location (string-ascii 100)))
+  (map-get? location-risk-factors { location: location })
+)
+
+(define-read-only (get-crop-vulnerability-data (crop (string-ascii 50)))
+  (map-get? crop-vulnerability { crop-type: crop })
 )
