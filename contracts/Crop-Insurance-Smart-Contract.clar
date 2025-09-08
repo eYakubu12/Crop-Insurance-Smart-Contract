@@ -10,6 +10,10 @@
 (define-constant err-invalid-weather-data (err u108))
 (define-constant err-unauthorized-oracle (err u109))
 
+(define-constant err-transfer-not-found (err u115))
+(define-constant err-transfer-expired (err u116))
+(define-constant err-self-transfer (err u117))
+
 (define-constant err-invalid-risk-score (err u111))
 (define-constant err-risk-data-not-found (err u112))
 
@@ -483,4 +487,92 @@
 
 (define-read-only (get-crop-vulnerability-data (crop (string-ascii 50)))
   (map-get? crop-vulnerability { crop-type: crop })
+)
+
+(define-map policy-transfers
+  { transfer-id: uint }
+  {
+    policy-id: uint,
+    seller: principal,
+    buyer: principal,
+    transfer-price: uint,
+    expiry-block: uint,
+    is-active: bool
+  }
+)
+
+(define-data-var next-transfer-id uint u1)
+
+(define-public (initiate-policy-transfer (policy-id uint) (buyer principal) (transfer-price uint) (duration-blocks uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) err-not-found))
+      (transfer-id (var-get next-transfer-id))
+      (current-block stacks-block-height)
+      (expiry-block (+ current-block duration-blocks))
+    )
+    (asserts! (is-eq (get farmer policy) tx-sender) err-owner-only)
+    (asserts! (get is-active policy) err-policy-not-active)
+    (asserts! (not (is-eq tx-sender buyer)) err-self-transfer)
+    (asserts! (> transfer-price u0) err-invalid-amount)
+    (map-set policy-transfers
+      { transfer-id: transfer-id }
+      {
+        policy-id: policy-id,
+        seller: tx-sender,
+        buyer: buyer,
+        transfer-price: transfer-price,
+        expiry-block: expiry-block,
+        is-active: true
+      }
+    )
+    (var-set next-transfer-id (+ transfer-id u1))
+    (ok transfer-id)
+  )
+)
+
+(define-public (approve-policy-transfer (transfer-id uint))
+  (let
+    (
+      (transfer-request (unwrap! (map-get? policy-transfers { transfer-id: transfer-id }) err-transfer-not-found))
+      (policy (unwrap! (map-get? policies { policy-id: (get policy-id transfer-request) }) err-not-found))
+      (current-block stacks-block-height)
+      (transfer-fee (/ (get transfer-price transfer-request) u20))
+    )
+    (asserts! (is-eq tx-sender (get buyer transfer-request)) err-owner-only)
+    (asserts! (get is-active transfer-request) err-transfer-not-found)
+    (asserts! (< current-block (get expiry-block transfer-request)) err-transfer-expired)
+    (asserts! (get is-active policy) err-policy-not-active)
+    (try! (stx-transfer? (get transfer-price transfer-request) tx-sender (get seller transfer-request)))
+    (try! (stx-transfer? transfer-fee tx-sender (as-contract tx-sender)))
+    (map-set policies
+      { policy-id: (get policy-id transfer-request) }
+      (merge policy { farmer: (get buyer transfer-request) })
+    )
+    (map-set policy-transfers
+      { transfer-id: transfer-id }
+      (merge transfer-request { is-active: false })
+    )
+    (var-set contract-balance (+ (var-get contract-balance) transfer-fee))
+    (ok true)
+  )
+)
+
+(define-public (withdraw-transfer-request (transfer-id uint))
+  (let
+    (
+      (transfer-request (unwrap! (map-get? policy-transfers { transfer-id: transfer-id }) err-transfer-not-found))
+    )
+    (asserts! (is-eq tx-sender (get seller transfer-request)) err-owner-only)
+    (asserts! (get is-active transfer-request) err-transfer-not-found)
+    (map-set policy-transfers
+      { transfer-id: transfer-id }
+      (merge transfer-request { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-transfer-request (transfer-id uint))
+  (map-get? policy-transfers { transfer-id: transfer-id })
 )
