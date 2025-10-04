@@ -17,6 +17,10 @@
 (define-constant err-invalid-risk-score (err u111))
 (define-constant err-risk-data-not-found (err u112))
 
+(define-constant err-insufficient-approvals (err u118))
+(define-constant err-already-approved (err u119))
+(define-constant err-not-co-insurer (err u120))
+(define-constant err-max-co-insurers (err u121))
 
 (define-constant err-invalid-tier (err u110))
 
@@ -575,4 +579,97 @@
 
 (define-read-only (get-transfer-request (transfer-id uint))
   (map-get? policy-transfers { transfer-id: transfer-id })
+)
+
+(define-map co-insurance-policies
+  { policy-id: uint }
+  {
+    co-insurers: (list 5 { participant: principal, contribution-percentage: uint }),
+    total-co-insurers: uint,
+    requires-approvals: uint,
+    is-co-insured: bool
+  }
+)
+
+(define-map co-insurer-approvals
+  { policy-id: uint, action-type: (string-ascii 20) }
+  {
+    approvers: (list 5 principal),
+    approval-count: uint,
+    action-executed: bool
+  }
+)
+
+(define-public (create-co-insurance-policy 
+  (premium uint) 
+  (coverage-amount uint) 
+  (duration-blocks uint) 
+  (crop-type (string-ascii 50)) 
+  (location (string-ascii 100))
+  (co-insurers (list 5 { participant: principal, contribution-percentage: uint }))
+  (required-approvals uint))
+  (let
+    (
+      (policy-id (var-get next-policy-id))
+      (current-block stacks-block-height)
+      (end-block (+ current-block duration-blocks))
+      (total-percentage (fold + (map get-contribution-percentage co-insurers) u0))
+      (co-insurers-count (len co-insurers))
+    )
+    (asserts! (is-eq total-percentage u100) err-invalid-amount)
+    (asserts! (and (>= co-insurers-count u2) (<= co-insurers-count u5)) err-max-co-insurers)
+    (asserts! (and (>= required-approvals u2) (<= required-approvals co-insurers-count)) err-invalid-amount)
+    (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+    (map-set policies
+      { policy-id: policy-id }
+      { farmer: tx-sender, premium-paid: premium, coverage-amount: coverage-amount, start-block: current-block, end-block: end-block, crop-type: crop-type, location: location, is-active: true, claim-processed: false }
+    )
+    (map-set co-insurance-policies
+      { policy-id: policy-id }
+      { co-insurers: co-insurers, total-co-insurers: co-insurers-count, requires-approvals: required-approvals, is-co-insured: true }
+    )
+    (var-set next-policy-id (+ policy-id u1))
+    (var-set contract-balance (+ (var-get contract-balance) premium))
+    (ok policy-id)
+  )
+)
+
+(define-public (approve-co-insurer-action (policy-id uint) (action-type (string-ascii 20)))
+  (let
+    (
+      (co-insurance (unwrap! (map-get? co-insurance-policies { policy-id: policy-id }) err-not-found))
+      (current-approval (default-to { approvers: (list), approval-count: u0, action-executed: false } (map-get? co-insurer-approvals { policy-id: policy-id, action-type: action-type })))
+      (is-co-insurer (is-some (index-of (map get-participant-principal (get co-insurers co-insurance)) tx-sender)))
+    )
+    (asserts! is-co-insurer err-not-co-insurer)
+    (asserts! (is-none (index-of (get approvers current-approval) tx-sender)) err-already-approved)
+    (asserts! (not (get action-executed current-approval)) err-claim-already-processed)
+    (let
+      (
+        (updated-approvers (unwrap! (as-max-len? (append (get approvers current-approval) tx-sender) u5) err-max-co-insurers))
+        (new-approval-count (+ (get approval-count current-approval) u1))
+      )
+      (map-set co-insurer-approvals
+        { policy-id: policy-id, action-type: action-type }
+        { approvers: updated-approvers, approval-count: new-approval-count, action-executed: false }
+      )
+      (ok new-approval-count)
+    )
+  )
+)
+
+(define-private (get-contribution-percentage (co-insurer { participant: principal, contribution-percentage: uint }))
+  (get contribution-percentage co-insurer)
+)
+
+(define-private (get-participant-principal (co-insurer { participant: principal, contribution-percentage: uint }))
+  (get participant co-insurer)
+)
+
+(define-read-only (get-co-insurance-details (policy-id uint))
+  (map-get? co-insurance-policies { policy-id: policy-id })
+)
+
+(define-read-only (get-action-approval-status (policy-id uint) (action-type (string-ascii 20)))
+  (map-get? co-insurer-approvals { policy-id: policy-id, action-type: action-type })
 )
