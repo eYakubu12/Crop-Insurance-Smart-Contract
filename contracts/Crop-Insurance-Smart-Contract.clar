@@ -24,6 +24,12 @@
 
 (define-constant err-invalid-tier (err u110))
 
+(define-constant err-endorsement-not-found (err u122))
+(define-constant err-endorsement-already-processed (err u123))
+(define-constant err-invalid-endorsement (err u124))
+
+(define-data-var next-endorsement-id uint u1)
+
 (define-data-var next-policy-id uint u1)
 (define-data-var contract-balance uint u0)
 (define-data-var oracle-address principal contract-owner)
@@ -672,4 +678,94 @@
 
 (define-read-only (get-action-approval-status (policy-id uint) (action-type (string-ascii 20)))
   (map-get? co-insurer-approvals { policy-id: policy-id, action-type: action-type })
+)
+
+(define-map policy-endorsements
+  { endorsement-id: uint }
+  {
+    policy-id: uint,
+    farmer: principal,
+    additional-coverage: uint,
+    additional-premium: uint,
+    duration-extension: uint,
+    submitted-block: uint,
+    processed: bool,
+    approved: bool
+  }
+)
+
+(define-map endorsement-history
+  { policy-id: uint }
+  { endorsement-ids: (list 10 uint) }
+)
+
+(define-public (create-endorsement (policy-id uint) (additional-coverage uint) (duration-extension uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) err-not-found))
+      (endorsement-id (var-get next-endorsement-id))
+      (current-block stacks-block-height)
+      (coverage-increase-ratio (if (> additional-coverage u0) (/ additional-coverage (get coverage-amount policy)) u0))
+      (base-premium (get premium-paid policy))
+      (calculated-premium (+ (/ (* base-premium coverage-increase-ratio) u100) (/ (* base-premium duration-extension) u1000)))
+    )
+    (asserts! (is-eq (get farmer policy) tx-sender) err-owner-only)
+    (asserts! (get is-active policy) err-policy-not-active)
+    (asserts! (< current-block (get end-block policy)) err-policy-expired)
+    (asserts! (or (> additional-coverage u0) (> duration-extension u0)) err-invalid-endorsement)
+    (try! (stx-transfer? calculated-premium tx-sender (as-contract tx-sender)))
+    (map-set policy-endorsements
+      { endorsement-id: endorsement-id }
+      {
+        policy-id: policy-id,
+        farmer: tx-sender,
+        additional-coverage: additional-coverage,
+        additional-premium: calculated-premium,
+        duration-extension: duration-extension,
+        submitted-block: current-block,
+        processed: false,
+        approved: false
+      }
+    )
+    (let
+      (
+        (current-history (default-to { endorsement-ids: (list) } (map-get? endorsement-history { policy-id: policy-id })))
+        (updated-history (unwrap! (as-max-len? (append (get endorsement-ids current-history) endorsement-id) u10) err-invalid-endorsement))
+      )
+      (map-set endorsement-history { policy-id: policy-id } { endorsement-ids: updated-history })
+    )
+    (var-set next-endorsement-id (+ endorsement-id u1))
+    (var-set contract-balance (+ (var-get contract-balance) calculated-premium))
+    (ok endorsement-id)
+  )
+)
+
+(define-public (approve-endorsement (endorsement-id uint))
+  (let
+    (
+      (endorsement (unwrap! (map-get? policy-endorsements { endorsement-id: endorsement-id }) err-endorsement-not-found))
+      (policy (unwrap! (map-get? policies { policy-id: (get policy-id endorsement) }) err-not-found))
+      (new-coverage (+ (get coverage-amount policy) (get additional-coverage endorsement)))
+      (new-end-block (+ (get end-block policy) (get duration-extension endorsement)))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (not (get processed endorsement)) err-endorsement-already-processed)
+    (map-set policies
+      { policy-id: (get policy-id endorsement) }
+      (merge policy { coverage-amount: new-coverage, end-block: new-end-block })
+    )
+    (map-set policy-endorsements
+      { endorsement-id: endorsement-id }
+      (merge endorsement { processed: true, approved: true })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-endorsement (endorsement-id uint))
+  (map-get? policy-endorsements { endorsement-id: endorsement-id })
+)
+
+(define-read-only (get-policy-endorsements (policy-id uint))
+  (map-get? endorsement-history { policy-id: policy-id })
 )
